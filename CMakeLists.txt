@@ -30,6 +30,12 @@ FetchContent_MakeAvailable(raylib)
 add_executable(ps2x_launcher src/main.cpp src/builder.cpp src/builder.h
                               src/platform.cpp src/platform.h src/glibc_compat.c)
 
+# RecompLauncher's setup step: the same engine, headless and per game, so a
+# release can build the game on the player's machine from their own disc.
+add_executable(ps2x_build tools/ps2x_build.cpp src/builder.cpp src/builder.h
+                            src/platform.cpp src/platform.h)
+target_include_directories(ps2x_build PRIVATE src)
+
 # One version, in one file, so a release and the binary cannot disagree about which
 # one it is.
 file(READ "${CMAKE_CURRENT_SOURCE_DIR}/VERSION" PS2X_LAUNCHER_VERSION)

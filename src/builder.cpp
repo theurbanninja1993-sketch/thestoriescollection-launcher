@@ -1668,6 +1668,10 @@ namespace builder
                 {
                     std::vector<std::string> environment = {"PS2X_NO_LAUNCH_MENU=1",
                                                             "PS2X_VU1_LEARN=" + learn,
+                                                            // The pass plays the game to record VU1 programs; nothing
+                                                            // of it is watched, so it must not be heard either. The
+                                                            // runtime skips the audio device entirely with this.
+                                                            "PS2X_NO_AUDIO=1",
                                                             "PS2X_PAD_SCRIPT=" + recipe.learnPadScript};
                     if (hidden)
                         environment.insert(environment.begin(), "PS2X_HIDDEN_WINDOW=1");

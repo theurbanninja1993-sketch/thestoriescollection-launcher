@@ -57,6 +57,33 @@ namespace
         return runner;
     }
 
+    // `--optimize`: compile the VU programs recorded during play into the build,
+    // then relink. This is the launcher's "Optimize" without the window, for a
+    // RecompLauncher install where setup is the only other way to trigger it.
+    int optimize(const std::string &portDir)
+    {
+        if (!builder::vuRecordingsPending(portDir))
+        {
+            std::printf("No new VU programs to compile.\n");
+            progress(1.0, "Nothing to do");
+            return 0;
+        }
+        progress(0.05, "Compiling the VU programs recorded during play");
+        builder::Callbacks callbacks;
+        callbacks.onLine = [](const std::string &line)
+        {
+            std::printf("%s\n", line.c_str());
+            std::fflush(stdout);
+        };
+        if (!builder::optimize(portDir, callbacks))
+        {
+            std::fprintf(stderr, "error: the VU programs could not be compiled\n");
+            return 1;
+        }
+        progress(1.0, "Ready");
+        return 0;
+    }
+
     // Keep the game self-contained: with portable.txt beside the runner, its
     // settings, saves and generated prompt art stay inside the install folder,
     // which is what the launcher's config/saves entries describe.
@@ -79,6 +106,7 @@ int main(int argc, char **argv)
     std::string image;
     std::string gameId;
     bool prepare = false;
+    bool optimizeRecordings = false;
 
     for (int i = 1; i < argc; ++i)
     {
@@ -86,6 +114,11 @@ int main(int argc, char **argv)
         if (arg == "--prepare")
         {
             prepare = true;
+            continue;
+        }
+        if (arg == "--optimize")
+        {
+            optimizeRecordings = true;
             continue;
         }
         if ((arg == "--game" || arg == "--iso" || arg == "--image") && i + 1 < argc)
@@ -106,6 +139,7 @@ int main(int argc, char **argv)
         if (arg == "-h" || arg == "--help")
         {
             std::printf("usage: ps2x_build --prepare --game <disc image> [--id <game>] [--source <dir>]\n"
+                        "       ps2x_build --optimize [--source <dir>]\n"
                         "       ps2x_build <port dir> <disc image> [game id]\n");
             return 0;
         }
@@ -123,6 +157,13 @@ int main(int argc, char **argv)
 
     if (portDir.empty())
         portDir = defaultSourceDir();
+
+    // --optimize: compile the VU programs the game recorded while it was played.
+    // A build can only compile what it has seen; anything else runs interpreted
+    // (about ten times slower) until this runs.
+    if (optimizeRecordings && !prepare)
+        return optimize(portDir);
+
     if (image.empty())
     {
         std::fprintf(stderr, "error: no disc image given (--game <image>)\n");
@@ -167,6 +208,18 @@ int main(int argc, char **argv)
         std::fprintf(stderr, "error: the build did not finish%s%s\n", failed.empty() ? "" : ": ",
                      failed.c_str());
         return 1;
+    }
+
+    // A build can only compile the VU programs it has seen. If this machine has
+    // recordings from play (a re-run of setup, or a copy that changed), compile
+    // them now instead of leaving them interpreted.
+    if (builder::vuRecordingsPending(portDir))
+    {
+        progress(0.95, "Compiling the VU programs recorded during play");
+        if (!builder::optimize(portDir, callbacks))
+        {
+            std::fprintf(stderr, "warning: the recorded VU programs could not be compiled; the game runs them interpreted\n");
+        }
     }
 
     makePortable(portDir);

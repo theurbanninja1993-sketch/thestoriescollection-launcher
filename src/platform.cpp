@@ -6,8 +6,10 @@
 #include <windows.h>
 #else
 #include <limits.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #endif
+#include <cstdlib>
 
 namespace fs = std::filesystem;
 
@@ -208,6 +210,66 @@ namespace platform
         for (const std::string &argument : arguments)
             command += " " + quotedForShell(argument);
         return std::system((command + " >/dev/null 2>&1 &").c_str()) == 0;
+#endif
+    }
+
+    int runAndWait(const std::string &program, const std::vector<std::string> &arguments)
+    {
+        if (program.empty())
+            return -1;
+#if defined(_WIN32)
+        // CreateProcess, not std::system: cmd would add its own quoting rules.
+        // Arguments are quoted the way the C runtime parses them (backslashes
+        // before a quote doubled, quotes escaped).
+        auto quote = [](const std::string &arg)
+        {
+            std::string out = "\"";
+            size_t slashes = 0;
+            for (char c : arg)
+            {
+                if (c == '\\')
+                {
+                    ++slashes;
+                    continue;
+                }
+                if (c == '"')
+                    out.append(slashes * 2 + 1, '\\');
+                else
+                    out.append(slashes, '\\');
+                slashes = 0;
+                out += c;
+            }
+            out.append(slashes * 2, '\\');
+            return out + "\"";
+        };
+        std::string command = quote(program);
+        for (const std::string &argument : arguments)
+            command += " " + quote(argument);
+        std::wstring wide(command.size() + 1, L'\0');
+        if (MultiByteToWideChar(CP_UTF8, 0, command.c_str(), -1, wide.data(), static_cast<int>(wide.size())) <= 0)
+            return -1;
+        // The game's working directory is its own folder, as when started directly.
+        const std::wstring dir = fs::u8path(program).parent_path().wstring();
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        PROCESS_INFORMATION pi{};
+        if (!CreateProcessW(nullptr, wide.data(), nullptr, nullptr, FALSE, 0, nullptr,
+                            dir.empty() ? nullptr : dir.c_str(), &si, &pi))
+            return -1;
+        WaitForSingleObject(pi.hProcess, INFINITE);
+        DWORD code = 0;
+        GetExitCodeProcess(pi.hProcess, &code);
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        return static_cast<int>(code);
+#else
+        const std::string dir = fs::path(program).parent_path().string();
+        std::string command = dir.empty() ? "" : "cd " + quotedForShell(dir) + " && ";
+        command += quotedForShell(program);
+        for (const std::string &argument : arguments)
+            command += " " + quotedForShell(argument);
+        const int status = std::system(command.c_str());
+        return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
 #endif
     }
 

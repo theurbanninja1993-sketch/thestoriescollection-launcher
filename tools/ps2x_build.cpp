@@ -107,6 +107,8 @@ int main(int argc, char **argv)
     std::string gameId;
     bool prepare = false;
     bool optimizeRecordings = false;
+    bool play = false;
+    std::vector<std::string> gameArgs;
 
     for (int i = 1; i < argc; ++i)
     {
@@ -120,6 +122,19 @@ int main(int argc, char **argv)
         {
             optimizeRecordings = true;
             continue;
+        }
+        // --play [--source <dir>] -- <game arguments...>: everything after `--`
+        // goes to the game unchanged.
+        if (arg == "--play")
+        {
+            play = true;
+            continue;
+        }
+        if (arg == "--" && play)
+        {
+            for (++i; i < argc; ++i)
+                gameArgs.emplace_back(argv[i] ? argv[i] : "");
+            break;
         }
         if ((arg == "--game" || arg == "--iso" || arg == "--image") && i + 1 < argc)
         {
@@ -140,6 +155,7 @@ int main(int argc, char **argv)
         {
             std::printf("usage: ps2x_build --prepare --game <disc image> [--id <game>] [--source <dir>]\n"
                         "       ps2x_build --optimize [--source <dir>]\n"
+                        "       ps2x_build --play [--source <dir>] -- <game arguments>\n"
                         "       ps2x_build <port dir> <disc image> [game id]\n");
             return 0;
         }
@@ -163,6 +179,22 @@ int main(int argc, char **argv)
     // (about ten times slower) until this runs.
     if (optimizeRecordings && !prepare)
         return optimize(portDir);
+
+    // --play: RecompLauncher's Play. A player there has no Optimize button, so
+    // VU programs first met in play used to stay interpreted (about ten times
+    // slower) for good - the "lag downtown" reports. Compile what the last
+    // session recorded (nothing to do, and instant, on most starts), then run
+    // the game and hand back its exit code. A failed compile never blocks play.
+    if (play)
+    {
+        if (builder::vuRecordingsPending(portDir) && optimize(portDir) != 0)
+            std::fprintf(stderr, "warning: playing with the recorded VU programs interpreted\n");
+        const std::string runner = builtProgram(portDir);
+        const int code = platform::runAndWait(runner, gameArgs);
+        if (code < 0)
+            std::fprintf(stderr, "error: could not start %s\n", runner.c_str());
+        return code < 0 ? 1 : code;
+    }
 
     if (image.empty())
     {

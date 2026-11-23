@@ -69,6 +69,11 @@ namespace platform
     // if they are told a command line".
     bool runDetached(const std::string &program, const std::vector<std::string> &arguments);
 
+    // Runs a program in its own folder, waits for it and returns its exit code
+    // (-1 when it could not be started). `ps2x_build --play` uses it so a
+    // launcher that watches the process it started still sees the game running.
+    int runAndWait(const std::string &program, const std::vector<std::string> &arguments);
+
     // Lets the next window another process opens take the foreground from this one.
     // Windows otherwise may keep it behind the launcher; elsewhere nothing to do.
     void allowOthersToTakeFront();

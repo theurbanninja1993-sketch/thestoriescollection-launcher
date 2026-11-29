@@ -98,6 +98,132 @@ namespace
             out << "This folder is self-contained: settings, saves and generated\n"
                    "prompt art stay beside the game.\n";
     }
+    // What a finished build was made from (build/.ps2x-built: the disc image,
+    // the game id, the source revision), so Play can rebuild after an update.
+    std::string sourceRevision(const std::string &portDir)
+    {
+        std::ifstream in(std::filesystem::path(portDir) / "SOURCE_REVISION");
+        std::string line;
+        std::getline(in, line);
+        return line;
+    }
+
+    void recordBuild(const std::string &portDir, const std::string &image, const std::string &gameId)
+    {
+        std::ofstream out(std::filesystem::path(portDir) / "build" / ".ps2x-built", std::ios::trunc);
+        if (out)
+            out << image << "\n" << gameId << "\n" << sourceRevision(portDir) << "\n";
+    }
+
+    // Whether Play must build first. An update unpacks the new release over the
+    // install: its source changes and the placeholder replaces the built game,
+    // and RecompLauncher does not run setup again - so Play does. Rebuilds when
+    // the game is missing or is the placeholder (a few KB; a real build is
+    // tens of MB), or was built from other source than this release's.
+    bool needsBuild(const std::string &portDir, std::string &image, std::string &gameId)
+    {
+        std::error_code ec;
+        const std::string runner = builtProgram(portDir);
+        const auto size = std::filesystem::exists(runner, ec) ? std::filesystem::file_size(runner, ec) : 0;
+        std::string recordedImage, recordedId, recordedRevision;
+        {
+            std::ifstream in(std::filesystem::path(portDir) / "build" / ".ps2x-built");
+            std::getline(in, recordedImage);
+            std::getline(in, recordedId);
+            std::getline(in, recordedRevision);
+        }
+        const std::string revision = sourceRevision(portDir);
+        const bool stale = size < 1024u * 1024u || (!recordedRevision.empty() && recordedRevision != revision);
+        if (!stale)
+            return false;
+        // The disc: as recorded, else as the extraction marker names it (installs
+        // from before the record), else the extracted folder itself.
+        const std::filesystem::path disc = std::filesystem::path(portDir) / "build" / "disc";
+        image = recordedImage;
+        if (image.empty() || !std::filesystem::exists(image, ec))
+        {
+            std::ifstream in(disc / ".ps2x-extracted");
+            std::string line;
+            std::getline(in, line);
+            line = line.substr(0, line.find('|'));
+            image = (!line.empty() && std::filesystem::exists(line, ec)) ? line : disc.string();
+        }
+        gameId = recordedId;
+        if (gameId.empty())
+        {
+            if (std::filesystem::exists(disc / "SLUS_214.23", ec))
+                gameId = "lcs";
+            else if (std::filesystem::exists(disc / "SLUS_215.90", ec))
+                gameId = "vcs";
+        }
+        return true;
+    }
+
+    // A build, as setup runs it: extract (unless the disc is already
+    // extracted), recompile, compile, link, then remember what it was built
+    // from so Play can rebuild after an update.
+    int build(const std::string &portDir, const std::string &image, const std::string &gameId)
+    {
+
+        const builder::Recipe recipe = builder::readRecipe(portDir, gameId);
+        if (!recipe.ok)
+        {
+            std::fprintf(stderr, "error: %s\n", recipe.error.c_str());
+            return 3;
+        }
+
+        const std::vector<int> steps = builder::plan(false);
+        const double stepCount = steps.empty() ? 1.0 : static_cast<double>(steps.size());
+        std::string failed;
+
+        builder::Callbacks callbacks;
+        callbacks.onStep = [&](int step)
+        {
+            const auto it = std::find(steps.begin(), steps.end(), step);
+            const double index = it == steps.end() ? 0.0 : static_cast<double>(std::distance(steps.begin(), it));
+            progress(index / stepCount, builder::stepName(step));
+        };
+        // The engine's own output carries the detail (a compiler error, which file
+        // failed); keep it in the launcher's log, and remember the last line so a
+        // failure says why.
+        callbacks.onLine = [&](const std::string &line)
+        {
+            std::printf("%s\n", line.c_str());
+            std::fflush(stdout);
+            if (!line.empty())
+                failed = line;
+        };
+
+        std::printf("Building %s from %s\n", recipe.directory.c_str(), image.c_str());
+        std::fflush(stdout);
+
+        builder::Targets targets;
+        if (!builder::run(portDir, image, recipe, targets, callbacks))
+        {
+            std::fprintf(stderr, "error: the build did not finish%s%s\n", failed.empty() ? "" : ": ",
+                         failed.c_str());
+            return 1;
+        }
+
+        // A build can only compile the VU programs it has seen. If this machine has
+        // recordings from play (a re-run of setup, or a copy that changed), compile
+        // them now instead of leaving them interpreted.
+        if (builder::vuRecordingsPending(portDir))
+        {
+            progress(0.95, "Compiling the VU programs recorded during play");
+            if (!builder::optimize(portDir, callbacks))
+            {
+                std::fprintf(stderr, "warning: the recorded VU programs could not be compiled; the game runs them interpreted\n");
+            }
+        }
+
+        makePortable(portDir);
+        recordBuild(portDir, image, gameId);
+        const std::string program = builtProgram(portDir);
+        std::printf("Built %s\n", program.c_str());
+        progress(1.0, "Ready");
+        return 0;
+    }
 }
 
 int main(int argc, char **argv)
@@ -187,6 +313,19 @@ int main(int argc, char **argv)
     // the game and hand back its exit code. A failed compile never blocks play.
     if (play)
     {
+        std::string rebuildImage, rebuildId;
+        if (needsBuild(portDir, rebuildImage, rebuildId))
+        {
+            std::printf("The game needs building for this version: building from %s\n", rebuildImage.c_str());
+            std::fflush(stdout);
+            const int built = build(portDir, rebuildImage, rebuildId);
+            if (built != 0)
+            {
+                std::fprintf(stderr, "error: the update's build did not finish. Run the game's setup in "
+                                     "RecompLauncher again (it reads your disc image).\n");
+                return built;
+            }
+        }
         if (builder::vuRecordingsPending(portDir) && optimize(portDir) != 0)
             std::fprintf(stderr, "warning: playing with the recorded VU programs interpreted\n");
         const std::string runner = builtProgram(portDir);
@@ -201,63 +340,6 @@ int main(int argc, char **argv)
         std::fprintf(stderr, "error: no disc image given (--game <image>)\n");
         return 2;
     }
-
-    const builder::Recipe recipe = builder::readRecipe(portDir, gameId);
-    if (!recipe.ok)
-    {
-        std::fprintf(stderr, "error: %s\n", recipe.error.c_str());
-        return 3;
-    }
-
-    const std::vector<int> steps = builder::plan(false);
-    const double stepCount = steps.empty() ? 1.0 : static_cast<double>(steps.size());
-    std::string failed;
-
-    builder::Callbacks callbacks;
-    callbacks.onStep = [&](int step)
-    {
-        const auto it = std::find(steps.begin(), steps.end(), step);
-        const double index = it == steps.end() ? 0.0 : static_cast<double>(std::distance(steps.begin(), it));
-        progress(index / stepCount, builder::stepName(step));
-    };
-    // The engine's own output carries the detail (a compiler error, which file
-    // failed); keep it in the launcher's log, and remember the last line so a
-    // failure says why.
-    callbacks.onLine = [&](const std::string &line)
-    {
-        std::printf("%s\n", line.c_str());
-        std::fflush(stdout);
-        if (!line.empty())
-            failed = line;
-    };
-
-    std::printf("Building %s from %s\n", recipe.directory.c_str(), image.c_str());
-    std::fflush(stdout);
-
-    builder::Targets targets;
-    if (!builder::run(portDir, image, recipe, targets, callbacks))
-    {
-        std::fprintf(stderr, "error: the build did not finish%s%s\n", failed.empty() ? "" : ": ",
-                     failed.c_str());
-        return 1;
-    }
-
-    // A build can only compile the VU programs it has seen. If this machine has
-    // recordings from play (a re-run of setup, or a copy that changed), compile
-    // them now instead of leaving them interpreted.
-    if (builder::vuRecordingsPending(portDir))
-    {
-        progress(0.95, "Compiling the VU programs recorded during play");
-        if (!builder::optimize(portDir, callbacks))
-        {
-            std::fprintf(stderr, "warning: the recorded VU programs could not be compiled; the game runs them interpreted\n");
-        }
-    }
-
-    makePortable(portDir);
-    const std::string program = builtProgram(portDir);
-    std::printf("Built %s\n", program.c_str());
-    progress(1.0, "Ready");
     (void)prepare;
-    return 0;
+    return build(portDir, image, gameId);
 }

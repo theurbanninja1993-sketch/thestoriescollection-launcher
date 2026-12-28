@@ -730,6 +730,40 @@ namespace builder
         }
     }
 
+    // Removes what compilers and linkers wrote since `since`, and says how many.
+    // One that was stopped can leave a half-written file, newer than its inputs.
+    static size_t dropRecentOutputs(const std::string &buildDir, fs::file_time_type since, const std::vector<std::string> &programs)
+    {
+        size_t dropped = 0;
+        std::error_code ec, file;
+        std::vector<fs::path> recent;
+        const auto isRecent = [&](const fs::path &path)
+        {
+            const auto when = fs::last_write_time(path, file);
+            return !file && when >= since;
+        };
+        for (fs::recursive_directory_iterator it(buildDir, fs::directory_options::skip_permission_denied, ec), end; !ec && it != end; it.increment(ec))
+        {
+            const std::string name = it->path().filename().string();
+            // Fetched sources and the disc's files are no compiler's output.
+            if (it->is_directory(file) && (name == "disc" || (name.size() > 4 && name.compare(name.size() - 4, 4, "-src") == 0)))
+            {
+                it.disable_recursion_pending();
+                continue;
+            }
+            const std::string kind = it->path().extension().string();
+            if ((kind == ".o" || kind == ".obj" || kind == ".d" || kind == ".a" || kind == ".gch" || kind == ".pch") &&
+                it->is_regular_file(file) && isRecent(it->path()))
+                recent.push_back(it->path());
+        }
+        for (const std::string &program : programs)
+            if (fs::is_regular_file(program, file) && isRecent(program))
+                recent.push_back(program);
+        for (const fs::path &path : recent)
+            dropped += fs::remove(path, file) ? 1 : 0;
+        return dropped;
+    }
+
     bool vuRecordingsPending(const std::string &portDir)
     {
         for (const std::string &folder : playedFolders(portDir))
@@ -1183,16 +1217,26 @@ namespace builder
         // judges by timestamps: a half-written output is *newer* than its inputs, so
         // it is never rebuilt and the build quietly stays broken. Two things say
         // that happened - a marker this file left behind, or a runner that is not
-        // executable - and either way the next build cleans the port's targets
-        // first rather than trusting what is there.
+        // executable. The marker's own time says when, so only what was written in the
+        // minutes before it is dropped and the rest is kept; without one nothing says
+        // when, and the next build cleans the port's targets first.
         const std::string marker = join(buildDir, ".ps2x-build-interrupted");
         std::error_code probe;
-        bool interrupted = fs::exists(marker, probe);
-        if (!interrupted && fs::exists(runner, probe) && !platform::fileIsExecutable(runner))
+        const bool stopped = fs::exists(marker, probe);
+        bool interrupted = false;
+        if (!stopped && fs::exists(runner, probe) && !platform::fileIsExecutable(runner))
             interrupted = true;
+        if (stopped)
+        {
+            const size_t dropped = dropRecentOutputs(buildDir, fs::last_write_time(marker, probe) - std::chrono::minutes(2),
+                                                     {ps2Recomp, ps2Iso, vu1Recomp, runner});
+            fs::remove(runner, probe);
+            fs::remove(marker, probe);
+            if (cb.onLine)
+                cb.onLine("an earlier build was stopped; going on, with " + std::to_string(dropped) + " files made again");
+        }
         if (interrupted)
         {
-            fs::remove(marker, probe);
             fs::remove(runner, probe);
             if (cb.onLine)
                 cb.onLine("an earlier build was interrupted; rebuilding what it touched");
@@ -1644,7 +1688,7 @@ namespace builder
                 if (status != 0)
                     return failed("configuring the port", status);
             }
-            std::vector<std::string> build = {cmake, "--build", buildDir, "--target", "ps2EntryRunner", "-j",
+            std::vector<std::string> build = {cmake, "--build", buildDir, "--target", "ps2EntryRunner", "vu1_recomp", "-j",
                                               std::to_string(cores())};
             if (interrupted)
                 build.push_back("--clean-first");
@@ -1820,7 +1864,7 @@ namespace builder
                     if (status != 0)
                         return failed("configuring the port with the microprograms", status);
                 }
-                std::vector<std::string> rebuild = {cmake, "--build", buildDir, "--target", "ps2EntryRunner", "-j",
+                std::vector<std::string> rebuild = {cmake, "--build", buildDir, "--target", "ps2EntryRunner", "vu1_recomp", "-j",
                                                     std::to_string(cores())};
                 if (interrupted)
                     rebuild.push_back("--clean-first");

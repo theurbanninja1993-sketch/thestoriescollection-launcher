@@ -10,7 +10,12 @@
 // to one front end is a change to the other.
 //
 //   ps2x_build --prepare --game <disc image> [--id lcs] [--source <dir>]
+//   ps2x_build --status [--source <dir>]                (what Play would do)
 //   ps2x_build <port dir> <disc image> [game id]        (the harness form)
+//
+// `--stop-file <path>` ends a build or an optimize when that file appears: a front
+// end cannot signal a program on Windows, and a killed build would leave its
+// compiler running.
 //
 // Exit 0 when the build finished, anything else when it did not.
 #include "builder.h"
@@ -18,15 +23,45 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace
 {
+    std::atomic<bool> g_stop{false};
+    std::atomic<int> g_child{0};
+
+    // Asks for the stop file a few times a second; the engine ends between steps,
+    // and the step that is running is ended here.
+    void watchStopFile(const std::string &file)
+    {
+        std::thread([file]
+                    {
+                        std::error_code ec;
+                        for (;;)
+                        {
+                            if (std::filesystem::exists(std::filesystem::u8path(file), ec))
+                            {
+                                g_stop = true;
+                                builder::stop(g_child);
+                            }
+                            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                        } })
+            .detach();
+    }
+
+    void makeStoppable(builder::Callbacks &callbacks)
+    {
+        callbacks.keepGoing = [] { return !g_stop.load(); };
+        callbacks.childPid = &g_child;
+    }
+
     void progress(double fraction, const std::string &text)
     {
         if (fraction < 0.0)
@@ -75,6 +110,7 @@ namespace
             std::printf("%s\n", line.c_str());
             std::fflush(stdout);
         };
+        makeStoppable(callbacks);
         if (!builder::optimize(portDir, callbacks))
         {
             std::fprintf(stderr, "error: the VU programs could not be compiled\n");
@@ -194,12 +230,19 @@ namespace
                 failed = line;
         };
 
+        makeStoppable(callbacks);
+
         std::printf("Building %s from %s\n", recipe.directory.c_str(), image.c_str());
         std::fflush(stdout);
 
         builder::Targets targets;
         if (!builder::run(portDir, image, recipe, targets, callbacks))
         {
+            if (g_stop)
+            {
+                std::fprintf(stderr, "stopped\n");
+                return 4;
+            }
             std::fprintf(stderr, "error: the build did not finish%s%s\n", failed.empty() ? "" : ": ",
                          failed.c_str());
             return 1;
@@ -234,6 +277,7 @@ int main(int argc, char **argv)
     bool prepare = false;
     bool optimizeRecordings = false;
     bool play = false;
+    bool status = false;
     std::vector<std::string> gameArgs;
 
     for (int i = 1; i < argc; ++i)
@@ -247,6 +291,16 @@ int main(int argc, char **argv)
         if (arg == "--optimize")
         {
             optimizeRecordings = true;
+            continue;
+        }
+        if (arg == "--status")
+        {
+            status = true;
+            continue;
+        }
+        if (arg == "--stop-file" && i + 1 < argc)
+        {
+            watchStopFile(argv[++i] ? argv[i] : "");
             continue;
         }
         // --play [--source <dir>] -- <game arguments...>: everything after `--`
@@ -282,6 +336,7 @@ int main(int argc, char **argv)
             std::printf("usage: ps2x_build --prepare --game <disc image> [--id <game>] [--source <dir>]\n"
                         "       ps2x_build --optimize [--source <dir>]\n"
                         "       ps2x_build --play [--source <dir>] -- <game arguments>\n"
+                        "       ps2x_build --status [--source <dir>]\n"
                         "       ps2x_build <port dir> <disc image> [game id]\n");
             return 0;
         }
@@ -299,6 +354,18 @@ int main(int argc, char **argv)
 
     if (portDir.empty())
         portDir = defaultSourceDir();
+
+    // --status: whether the game is ready to play, for a front end. `built 0` with
+    // an image means an update: Play would build again from that.
+    if (status)
+    {
+        std::string image, id;
+        const bool needed = needsBuild(portDir, image, id);
+        std::error_code ec;
+        const bool known = std::filesystem::exists(std::filesystem::path(portDir) / "build" / ".ps2x-built", ec);
+        std::printf("built %d\nimage %s\n", needed ? 0 : 1, needed && known ? image.c_str() : "");
+        return 0;
+    }
 
     // --optimize: compile the VU programs the game recorded while it was played.
     // A build can only compile what it has seen; anything else runs interpreted
@@ -328,7 +395,11 @@ int main(int argc, char **argv)
         }
         if (builder::vuRecordingsPending(portDir) && optimize(portDir) != 0)
             std::fprintf(stderr, "warning: playing with the recorded VU programs interpreted\n");
+        if (g_stop)
+            return 4;
         const std::string runner = builtProgram(portDir);
+        std::printf("starting %s\n", runner.c_str());
+        std::fflush(stdout);
         const int code = platform::runAndWait(runner, gameArgs);
         if (code < 0)
             std::fprintf(stderr, "error: could not start %s\n", runner.c_str());

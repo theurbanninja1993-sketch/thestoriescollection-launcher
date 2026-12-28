@@ -573,6 +573,54 @@ namespace builder
             }
         }
 
+        // Everything in games/<id>/ the running game reads from beside itself: the
+        // achievement set, the button prompts, the menu's and the retry screen's art,
+        // the weapon icons, the logo and the name font. Named here is only what stays
+        // behind, so art a later version of the port adds needs no new launcher.
+        // On a first build the folder does not exist yet, so it is made here.
+        void installGameFiles(const std::string &from, const std::string &to,
+                              const std::function<void(const std::string &)> &onLine)
+        {
+            auto staysBehind = [](const fs::path &path)
+            {
+                const std::string name = path.filename().string();
+                // config/ here is the recompiler's; beside the runner it is the player's settings.
+                return name == "config" || name == "tools" || name == "game.toml" ||
+                       name == "achievements-selftest.toml" || path.extension() == ".md" || name[0] == '.';
+            };
+            size_t copied = 0;
+            std::string problem;
+            auto copyOne = [&](const fs::path &source, const fs::path &target)
+            {
+                std::error_code ec;
+                fs::create_directories(target.parent_path(), ec);
+                std::error_code copyEc;
+                fs::copy_file(source, target, fs::copy_options::overwrite_existing, copyEc);
+                if (!copyEc)
+                    ++copied;
+                else if (problem.empty())
+                    problem = target.string() + ": " + copyEc.message();
+            };
+            std::error_code ec;
+            for (const fs::directory_entry &entry : fs::directory_iterator(from, ec))
+            {
+                if (staysBehind(entry.path()))
+                    continue;
+                const fs::path target = fs::path(to) / entry.path().filename();
+                if (entry.is_regular_file())
+                    copyOne(entry.path(), target);
+                else if (entry.is_directory())
+                    for (const fs::directory_entry &inner : fs::recursive_directory_iterator(entry.path(), ec))
+                        if (inner.is_regular_file())
+                            copyOne(inner.path(), target / inner.path().lexically_relative(entry.path()));
+            }
+            if (!onLine)
+                return;
+            onLine("put " + std::to_string(copied) + " achievement and art file(s) beside the game");
+            if (!problem.empty())
+                onLine("WARNING: some could not be copied, the first being " + problem);
+        }
+
         // The generated code is installed by content, not by timestamp: the build
         // keys off timestamps, so rewriting 10,000 identical files would force a
         // full rebuild every single time.
@@ -1533,27 +1581,9 @@ namespace builder
             size_t copied = 0, kept = 0;
             installDirectory(generated, join(portDir, "ps2xRuntime/include"), ".h", copied, kept);
             installDirectory(generated, join(portDir, "ps2xRuntime/src/runner"), ".cpp", copied, kept);
-            // The achievement set travels with the game, not with the source: it is
-            // read from beside the runner, so a built game has one and the engine
-            // finds it without being told where to look.
-            std::error_code setEc;
-            const std::string setSource = join(recipe.directory, "achievements.toml");
-            if (fs::exists(setSource, setEc))
-            {
-                fs::copy_file(setSource, join(portDir, "build/ps2xRuntime/achievements.toml"),
-                              fs::copy_options::overwrite_existing, setEc);
-                if (cb.onLine)
-                    cb.onLine("the achievement set travels with the game");
-            }
-            // The button-prompt art travels with the game too (games/<id>/prompts):
-            // the runner looks for it in prompts/ beside itself.
-            const std::string promptsSource = join(recipe.directory, "prompts");
-            if (fs::is_directory(promptsSource, setEc))
-            {
-                copyTree(promptsSource, join(portDir, "build/ps2xRuntime/prompts"));
-                if (cb.onLine)
-                    cb.onLine("the button-prompt art travels with the game");
-            }
+            // The achievement set and the art travel with the game, not with the source:
+            // the runner reads them from beside itself.
+            installGameFiles(recipe.directory, join(portDir, "build/ps2xRuntime"), cb.onLine);
             if (cb.onLine)
                 cb.onLine("copied " + std::to_string(copied) + ", left " + std::to_string(kept) + " alone");
         }
@@ -1861,9 +1891,7 @@ namespace builder
                       "rem Runs the port from this folder, whatever the current directory is.\r\n"
                       "cd /d \"%~dp0\"\r\n"
                       "ps2EntryRunner.exe %*\r\n");
-            const std::string setSource = join(recipe.directory, "achievements.toml");
-            if (fs::exists(setSource, ec))
-                fs::copy_file(setSource, join(out, "achievements.toml"), fs::copy_options::overwrite_existing, ec);
+            installGameFiles(recipe.directory, out, cb.onLine);
             const std::string readme = readFile(join(portDir, "docs/PORTABLE.txt"));
             if (!readme.empty())
                 writeFile(join(out, "README.txt"), readme);

@@ -28,8 +28,8 @@ namespace platform
     // Steam puts its own copies of system libraries (libcurl among them) in
     // LD_LIBRARY_PATH, and a program started from it, or from a desktop started
     // by it, hands them on: the system's cmake and linker then find those and the
-    // game does not link. Takes Steam's folders out of this process's environment, so
-    // out of everything it starts. Nothing on Windows.
+    // game does not link. Takes Steam's folders, and those of an AppImage, out of this
+    // process's environment, so out of everything it starts. Nothing on Windows.
     void dropSteamLibraries();
 
     // Opens a URL in whatever this desktop uses for one. False only when the

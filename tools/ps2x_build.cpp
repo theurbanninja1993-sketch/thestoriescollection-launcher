@@ -384,6 +384,17 @@ int main(int argc, char **argv)
         std::string rebuildImage, rebuildId;
         if (needsBuild(portDir, rebuildImage, rebuildId))
         {
+            // A new download put beside the old one has no disc and no game yet. Building
+            // from its empty disc folder only ends in an error about something else.
+            std::error_code ec;
+            if (rebuildId.empty() || !std::filesystem::exists(rebuildImage, ec))
+            {
+                std::fprintf(stderr, "error: this folder has not been set up yet: there is no game in it, and no disc to "
+                                     "build it from. Open the program named after the game in this folder and choose your "
+                                     "disc image (it can also bring your saves from an older folder), or run the setup in "
+                                     "RecompLauncher.\n");
+                return 5;
+            }
             std::printf("The game needs building for this version: building from %s\n", rebuildImage.c_str());
             std::fflush(stdout);
             const int built = build(portDir, rebuildImage, rebuildId);

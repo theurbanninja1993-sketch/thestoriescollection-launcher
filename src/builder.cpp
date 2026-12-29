@@ -23,6 +23,7 @@
 #include <thread>
 
 #if !defined(_WIN32)
+#include <dlfcn.h>
 #include <poll.h>
 #include <signal.h>
 #include <sys/wait.h>
@@ -165,7 +166,9 @@ namespace builder
                         if (std::find(ours.begin(), ours.end(), key) == ours.end())
                             merged.push_back(entry);
                     }
-                    merged.insert(merged.end(), environment.begin(), environment.end());
+                    for (const std::string &kv : environment)
+                        if (kv.find('=') != std::string::npos) // a bare name takes that variable away
+                            merged.push_back(kv);
                 }
                 std::vector<char *> env;
                 for (std::string &e : merged)
@@ -772,6 +775,249 @@ namespace builder
         return false;
     }
 
+#if !defined(_WIN32)
+    namespace
+    {
+        // ------------------------------------------- the compiler, on Linux
+        // The same idea as on Windows: a compiler, CMake and Ninja, pinned, each fetched
+        // once into a folder beside the source. Asking for the system's own instead meant
+        // that every distribution, and every half-installed set of -devel packages, was a
+        // different build; systems like Bazzite and SteamOS could not build at all.
+        // PS2X_BUILD_TOOLS=system goes back to cmake and the compiler on PATH.
+        const char *const kZig = "zig-x86_64-linux-0.14.1";
+        const char *const kCMake = "cmake-3.31.6-linux-x86_64";
+        const char *const kNinja = "ninja-1.12.1";
+        const char *const kToolchainFile = "cmake/toolchains/portable-linux-x86_64.cmake";
+
+        std::string toolchainsDir(const std::string &portDir)
+        {
+            return join(fs::path(portDir).parent_path().generic_string(), "toolchains");
+        }
+
+        bool portableTools(const std::string &portDir)
+        {
+#if defined(__x86_64__)
+            const char *choice = std::getenv("PS2X_BUILD_TOOLS");
+            std::error_code ec;
+            // Sources from before this have no toolchain file, and build as they did.
+            return !(choice != nullptr && std::string(choice) == "system") && fs::exists(join(portDir, kToolchainFile), ec);
+#else
+            (void)portDir;
+            return false;
+#endif
+        }
+
+        // What a shell, Homebrew, an AppImage or Steam may have set for its own programs,
+        // and CMake, the compiler or curl would act on.
+        const std::vector<std::string> kCleanEnvironment = {
+            "CC", "CXX", "CFLAGS", "CXXFLAGS", "CPPFLAGS", "LDFLAGS", "CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH",
+            "LIBRARY_PATH", "LD_LIBRARY_PATH", "LD_PRELOAD", "PKG_CONFIG_PATH", "PKG_CONFIG_LIBDIR", "CMAKE_PREFIX_PATH",
+            "CMAKE_INCLUDE_PATH", "CMAKE_LIBRARY_PATH", "CMAKE_GENERATOR", "CMAKE_TOOLCHAIN_FILE", "CMAKE_BUILD_TYPE",
+            "CMAKE_C_COMPILER_LAUNCHER", "CMAKE_CXX_COMPILER_LAUNCHER", "CMAKE_BUILD_PARALLEL_LEVEL", "CMAKE_ROOT",
+            "CMAKE_MODULE_PATH", "VITASDK", "DESTDIR", "VERBOSE", "NINJA_STATUS", "ZIG_LOCAL_CACHE_DIR", "ZIG_LIB_DIR"};
+
+        // The system's certificates, wherever this distribution keeps them: the CMake
+        // fetched here was built elsewhere and knows only some of the places.
+        std::string certificates()
+        {
+            std::error_code ec;
+            for (const char *file : {"/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt",
+                                     "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem", "/etc/ssl/ca-bundle.pem",
+                                     "/etc/ssl/cert.pem", "/etc/pki/tls/cert.pem"})
+                if (fs::exists(file, ec) && fs::file_size(file, ec) > 1000)
+                    return file;
+            return {};
+        }
+
+        std::vector<std::string> cleanEnvironment()
+        {
+            std::vector<std::string> environment = kCleanEnvironment;
+            const std::string file = certificates();
+            if (!file.empty() && std::getenv("SSL_CERT_FILE") == nullptr)
+                environment.push_back("SSL_CERT_FILE=" + file);
+            return environment;
+        }
+
+        // Every way a build can stop for a reason the player can do something about, from
+        // the lines the tools printed. Empty when none is known.
+        std::string adviceFor(const std::string &line)
+        {
+            const auto has = [&](const char *text) { return line.find(text) != std::string::npos; };
+            if (has("No space left on device") || has("Disk quota exceeded"))
+                return "The drive is full. A build needs about 6 GB free.";
+            if (has("Killed") || has("signal 9") || has("out of memory") || has("OutOfMemory") || has("std::bad_alloc"))
+                return "The PC ran out of memory. Close other programs and build again; what was compiled is kept.";
+            if (has("Could not resolve host") || has("Couldn't resolve host") || has("Failed to connect") ||
+                has("Connection timed out") || has("Timeout was reached") || has("Couldn't connect to server"))
+                return "The download did not go through. Check the internet connection (GitHub and ziglang.org have to be "
+                       "reachable), then build again.";
+            if (has("SSL certificate") || has("SSL peer certificate"))
+                return "The download was refused because its certificate could not be checked. Look at the PC's date and "
+                       "time, then build again.";
+            if (has("Read-only file system") || has("Permission denied"))
+                return "A file could not be written or run. Move the whole folder somewhere under your home folder and "
+                       "build again.";
+            return {};
+        }
+
+        using Shell = std::function<int(const std::vector<std::string> &)>;
+
+        // Fetches what is missing and says where the tools are. False with the reason said.
+        bool fetchTools(const std::string &portDir, const Shell &shell, const OnLine &say)
+        {
+            std::error_code ec;
+            const std::string toolchains = toolchainsDir(portDir);
+            fs::create_directories(toolchains, ec);
+
+            struct Source
+            {
+                const char *url, *sha256, *folder; // folder: what it unpacks to, "" for loose files
+            };
+            struct Tool
+            {
+                const char *what, *name, *program, *ask;
+                std::vector<Source> sources;
+            };
+            const std::vector<Tool> tools = {
+                {"CMake (55 MB)", kCMake, "bin/cmake", "--version",
+                 {{"https://github.com/Kitware/CMake/releases/download/v3.31.6/cmake-3.31.6-linux-x86_64.tar.gz",
+                   "5a1133ff103c71eb5120e2cc3de922733e7d8a26a98ae716397e8676adb367bf", kCMake}}},
+                {"Ninja", kNinja, "ninja", "--version",
+                 {{"https://github.com/ninja-build/ninja/releases/download/v1.12.1/ninja-linux.zip",
+                   "6f98805688d19672bd699fbbfa2c2cf0fc054ac3df1f0e6a47664d963d530255", ""}}},
+                {"the compiler (50 MB)", kZig, "zig", "version",
+                 {{"https://ziglang.org/download/0.14.1/zig-x86_64-linux-0.14.1.tar.xz",
+                   "24aeeec8af16c381934a6cd7d95c807a8cb2cf7df9fa40d359aa884195c4716c", kZig},
+                  // The same program as Python's package index carries it.
+                  {"https://files.pythonhosted.org/packages/9d/ef/494f128ea7ec3345850bbd75d2cb7b987006fb5601c37543e8fa83e5e3d4/"
+                   "ziglang-0.14.1-py3-none-manylinux_2_12_x86_64.manylinux2010_x86_64.musllinux_1_1_x86_64.whl",
+                   "6eb9d4d759b292c83810dbee2e9e8e3fbfbf01d864e6e9811bae711fd74e1c2f", "ziglang"}}},
+            };
+            const std::string cmake = join(toolchains, std::string(kCMake) + "/bin/cmake");
+
+            for (const Tool &tool : tools)
+            {
+                const std::string home = join(toolchains, tool.name);
+                const std::string program = join(home, tool.program);
+                // Moved into place only when whole, so a folder that is there is finished.
+                bool have = fs::exists(program, ec);
+                for (size_t i = 0; !have && i < tool.sources.size(); ++i)
+                {
+                    const Source &source = tool.sources[i];
+                    const std::string partial = join(toolchains, std::string(tool.name) + ".part");
+                    say(std::string("fetching ") + tool.what + ", once" + (i > 0 ? ", from its second address" : ""));
+                    fs::remove(partial, ec);
+                    // Not every distribution installs curl; one of these is on all of them.
+                    int status = 127;
+                    bool any = false;
+                    for (const std::vector<std::string> &with : std::vector<std::vector<std::string>>{
+                             {"curl", "-fsSL", "--retry", "3", "--connect-timeout", "20", "-o", partial, source.url},
+                             {"wget", "-q", "--tries=3", "--timeout=30", "-O", partial, source.url},
+                             {"python3", "-c",
+                              "import sys,urllib.request;urllib.request.urlretrieve(sys.argv[1],sys.argv[2])", source.url,
+                              partial}})
+                    {
+                        status = shell(with);
+                        any = any || status != 127;
+                        if (status == 0)
+                            break;
+                    }
+                    if (!any)
+                    {
+                        say("This system has nothing to download with. Install curl with its package manager, then build "
+                            "again; it is the only thing the build needs.");
+                        return false;
+                    }
+                    if (status != 0)
+                    {
+                        say(std::string("could not download ") + tool.what + " from " + source.url);
+                        continue;
+                    }
+                    const std::string sums = partial + ".sha256";
+                    writeFile(sums, std::string(source.sha256) + "  " + partial + "\n");
+                    const bool intact = shell({"sha256sum", "--check", "--status", sums}) == 0;
+                    fs::remove(sums, ec);
+                    if (!intact)
+                    {
+                        say(std::string("the download of ") + tool.what + " is damaged or not the expected file; it was thrown away");
+                        fs::remove(partial, ec);
+                        continue;
+                    }
+                    say(std::string("unpacking ") + tool.what);
+                    const std::string fresh = join(toolchains, std::string(tool.name) + ".new");
+                    fs::remove_all(fresh, ec);
+                    fs::create_directories(fresh, ec);
+                    // CMake unpacks the others: it needs no xz or unzip on the system.
+                    status = std::string(tool.name) == kCMake ? shell({"tar", "-xzf", partial, "-C", fresh})
+                                                              : shell({cmake, "-E", "chdir", fresh, cmake, "-E", "tar", "xf", partial});
+                    const std::string unpacked = source.folder[0] != '\0' ? join(fresh, source.folder) : fresh;
+                    const std::string made = join(unpacked, tool.program);
+                    if (status == 0 && fs::exists(made, ec))
+                    {
+                        fs::permissions(made, fs::perms::owner_exec | fs::perms::group_exec | fs::perms::others_exec,
+                                        fs::perm_options::add, ec);
+                        fs::remove_all(home, ec);
+                        fs::rename(unpacked, home, ec);
+                        have = !ec;
+                    }
+                    fs::remove(partial, ec);
+                    fs::remove_all(fresh, ec);
+                    if (!have)
+                        say(std::string("unpacking ") + tool.what + " into " + toolchains + " failed");
+                }
+                if (!have)
+                {
+                    say(std::string("The build needs ") + tool.what + " and could not get it. Check the internet connection and "
+                        "the free space on this drive, then build again. Nothing has to be installed.");
+                    return false;
+                }
+                const int status = shell({program, tool.ask});
+                if (status != 0)
+                {
+                    say(std::string("The build tools in ") + toolchains + " do not run (" + tool.program + ", exit " +
+                        std::to_string(status) + "). A drive that does not allow programs to run does this: move the whole "
+                        "folder somewhere under your home folder, and build again.");
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        // A build folder that other tools configured, or that has moved since, cannot be
+        // gone on with. Its cache goes; the disc, the saves and the settings in it stay.
+        void dropForeignCache(const std::string &portDir, const std::string &buildDir, const OnLine &say)
+        {
+            std::error_code ec;
+            const std::string cache = readFile(join(buildDir, "CMakeCache.txt"));
+            if (cache.empty())
+                return;
+            const auto value = [&](const char *key) -> std::string
+            {
+                const size_t at = cache.find(key);
+                if (at == std::string::npos)
+                    return {};
+                const size_t from = cache.find('=', at) + 1;
+                return cache.substr(from, cache.find('\n', from) - from);
+            };
+            const std::string zig = value("\nPS2X_ZIG_ROOT:");
+            const bool ours = !zig.empty() && fs::equivalent(zig, join(toolchainsDir(portDir), kZig), ec) &&
+                              fs::equivalent(value("\nCMAKE_HOME_DIRECTORY:"), portDir, ec);
+            if (ours)
+                return;
+            say("starting the build folder again: it was made with other tools or in another place");
+            fs::remove(join(buildDir, "CMakeCache.txt"), ec);
+            fs::remove_all(join(buildDir, "CMakeFiles"), ec);
+            // The fetched sources have small builds of their own, with the same trouble.
+            std::vector<fs::path> old;
+            for (const fs::directory_entry &entry : fs::directory_iterator(join(buildDir, "_deps"), ec))
+                if (entry.path().filename().string().find("-subbuild") != std::string::npos)
+                    old.push_back(entry.path());
+            for (const fs::path &path : old)
+                fs::remove_all(path, ec);
+        }
+    }
+#endif
+
     bool optimize(const std::string &portDir, const Callbacks &cb)
     {
         std::error_code ec;
@@ -784,7 +1030,14 @@ namespace builder
             cmake = "cmake";
 #else
         const std::string exe;
-        const std::string cmake = "cmake";
+        std::string cmake = "cmake";
+        std::vector<std::string> environment;
+        // A build folder goes on with the tools that made it, whichever they were.
+        if (readFile(join(buildDir, "CMakeCache.txt")).find("\nPS2X_ZIG_ROOT:") != std::string::npos)
+        {
+            cmake = join(toolchainsDir(portDir), std::string(kCMake) + "/bin/cmake");
+            environment = cleanEnvironment();
+        }
 #endif
         const std::string vu1Recomp = join(buildDir, "ps2xRuntime/vu1_recomp") + exe;
         if (!fs::exists(vu1Recomp, ec) || !fs::exists(join(buildDir, "CMakeCache.txt"), ec))
@@ -795,7 +1048,10 @@ namespace builder
         }
         std::atomic<int> owned{0};
         std::atomic<int> &pid = cb.childPid != nullptr ? *cb.childPid : owned;
-        auto shell = [&](const std::vector<std::string> &argv) { return runTool(argv, "", {}, cb.onLine, pid, 0); };
+#if defined(_WIN32)
+        const std::vector<std::string> environment;
+#endif
+        auto shell = [&](const std::vector<std::string> &argv) { return runTool(argv, "", environment, cb.onLine, pid, 0); };
 
         // Moved, not copied: the game records only programs it has no compiled
         // version of, and once these are compiled it stops recording them.
@@ -1280,8 +1536,23 @@ namespace builder
                 cb.onStep(id);
             return cb.keepGoing == nullptr || cb.keepGoing();
         };
+        // What the tools print also says why they stopped, often far above the last line.
+        std::string advice;
+        const OnLine heard = [&](const std::string &line)
+        {
+#if !defined(_WIN32)
+            if (advice.empty())
+                advice = adviceFor(line);
+#endif
+            if (cb.onLine)
+                cb.onLine(line);
+        };
+        std::vector<std::string> environment;
         auto shell = [&](const std::vector<std::string> &argv, const std::string &cwd) -> int
-        { return runTool(argv, cwd, {}, cb.onLine, pid, 0); };
+        {
+            advice.clear();
+            return runTool(argv, cwd, environment, heard, pid, 0);
+        };
 
         // Every step that can fail says what failed. This line is what the player
         // ends up reading on the build-ended screen, and "nothing was reported"
@@ -1296,7 +1567,8 @@ namespace builder
                     line += " - the program is not installed, or not on PATH";
                 else if (status > 0)
                     line += " (exit " + std::to_string(status) + ")";
-                line += ". Everything it printed is in the log.";
+                line += ". ";
+                line += advice.empty() ? "Everything it printed is in the log." : advice;
                 cb.onLine(line);
             }
             return false;
@@ -1418,7 +1690,70 @@ namespace builder
         // ---------------------------------------------------------------- tools
         if (!step(StepTools))
             return false;
+        if (!fs::exists(image, ec))
+        {
+            if (cb.onLine)
+                cb.onLine("The disc image is not there any more: " + image + ". Choose it again.");
+            return false;
+        }
         fs::create_directories(buildDir, ec);
+#if !defined(_WIN32)
+        {
+            // Said now and plainly: the first tool to meet it would say something else.
+            const std::string trial = join(buildDir, ".ps2x-write-test");
+            if (!writeFile(trial, "x"))
+            {
+                heard("This folder cannot be written to: " + portDir +
+                      ". Move the whole folder somewhere under your home folder, and build again.");
+                return false;
+            }
+            fs::remove(trial, ec);
+        }
+        if (portableTools(portDir))
+        {
+            // A first build ends at about 4 GB (disc files, tools, compiled code); an update
+            // reuses most of it.
+            if (!fs::exists(builtGameDir(portDir), ec))
+            {
+                const fs::space_info space = fs::space(portDir, ec);
+                if (!ec && space.available < 5000000000ull)
+                {
+                    heard("The build needs about 5 GB of free space on this drive, and " +
+                          std::to_string(space.available / 100000000 / 10) + "." +
+                          std::to_string(space.available / 100000000 % 10) +
+                          " GB is free. Make room, or move this folder to another drive, and build again.");
+                    return false;
+                }
+            }
+            // The only things taken from the system. A desktop has them; a bare container
+            // or server does not, and would find out after minutes of compiling.
+            std::string missing;
+            for (const char *library : {"libEGL.so.1", "libGLX.so.0", "libX11.so.6"})
+            {
+                if (void *handle = dlopen(library, RTLD_LAZY | RTLD_LOCAL))
+                    dlclose(handle);
+                else
+                    missing += (missing.empty() ? "" : ", ") + std::string(library);
+            }
+            if (!missing.empty())
+            {
+                heard("This system has no " + missing + ", which the game draws with. Install your graphics card's "
+                      "OpenGL driver packages (Mesa for AMD and Intel) and libX11, then build again.");
+                return false;
+            }
+            environment = cleanEnvironment();
+            if (!fetchTools(portDir, [&](const std::vector<std::string> &argv) { return shell(argv, ""); }, heard))
+                return false;
+            const std::string toolchains = toolchainsDir(portDir);
+            cmake = join(toolchains, std::string(kCMake) + "/bin/cmake");
+            hostFlags.insert(hostFlags.begin(),
+                             {"-G", "Ninja", "-DCMAKE_MAKE_PROGRAM=" + join(toolchains, std::string(kNinja) + "/ninja"),
+                              "-DCMAKE_TOOLCHAIN_FILE=" + join(portDir, kToolchainFile),
+                              "-DPS2X_ZIG_ROOT=" + join(toolchains, kZig), "-Wno-dev"});
+            heard("compiler: " + join(toolchains, kZig));
+            dropForeignCache(portDir, buildDir, heard);
+        }
+#endif
         {
             const int status = shell(configureArgs({}), "");
             if (status != 0)
@@ -1554,7 +1889,7 @@ namespace builder
             // Configured here rather than at the end because it takes minutes and
             // nothing about it depends on the game having been compiled.
             {
-                const int status = shell({"cmake", "-S", portDir, "-B", buildWin, "-DCMAKE_BUILD_TYPE=Release",
+                const int status = shell({cmake, "-S", portDir, "-B", buildWin, "-DCMAKE_BUILD_TYPE=Release",
                                           "-DCMAKE_TOOLCHAIN_FILE=" + join(portDir, "cmake/toolchains/llvm-mingw-x86_64.cmake"),
                                           "-DLLVM_MINGW_ROOT=" + toolchainRoot},
                                          "");
@@ -1904,7 +2239,7 @@ namespace builder
             // programs on the link line resolves raylib's CloseWindow and ShowCursor
             // against USER32's copies and stops with duplicate symbols.
             {
-                const int status = shell({"cmake", "-S", portDir, "-B", buildWin, "-DCMAKE_BUILD_TYPE=Release",
+                const int status = shell({cmake, "-S", portDir, "-B", buildWin, "-DCMAKE_BUILD_TYPE=Release",
                                           "-DCMAKE_TOOLCHAIN_FILE=" + join(portDir, "cmake/toolchains/llvm-mingw-x86_64.cmake"),
                                           "-DLLVM_MINGW_ROOT=" + toolchainRoot, "-DPS2X_VU1_PROGRAMS=" + vu1Dir},
                                          "");
@@ -1912,7 +2247,7 @@ namespace builder
                     return failed("configuring the Windows build", status);
             }
             {
-                const int status = shell({"cmake", "--build", buildWin, "--target", "ps2EntryRunner", "-j",
+                const int status = shell({cmake, "--build", buildWin, "--target", "ps2EntryRunner", "-j",
                                           std::to_string(cores())},
                                          "");
                 if (status != 0)

@@ -53,7 +53,8 @@ namespace platform
             std::string lower = folder;
             for (char &c : lower)
                 c = c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
-            if (lower.find("steam") != std::string::npos)
+            // An AppImage (RecompLauncher is one) does the same with its own, under /tmp/.mount_*.
+            if (lower.find("steam") != std::string::npos || lower.find("/.mount_") != std::string::npos)
                 dropped = true;
             else if (!folder.empty())
                 kept += (kept.empty() ? "" : ":") + folder;

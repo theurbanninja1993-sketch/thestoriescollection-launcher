@@ -2465,10 +2465,9 @@ int main(int argc, char **argv)
                           // Linux only: on Windows the build brings its own compiler and
                           // libraries, so there is nothing to install, and the plain report
                           // (with the log) is the right answer.
-                          bool linuxHost = true;
-#if defined(PS2X_LAUNCHER_WINDOWS)
-                          linuxHost = false;
-#endif
+                          // On Linux it brings them too now, and only a build inside WSL
+                          // of an older source still asks the system.
+                          const bool linuxHost = builder::runningUnderWsl();
                           if (linuxHost && (said.find("Could NOT find") != std::string::npos ||
                               said.find("missing:") != std::string::npos ||
                               said.find("cannot find -l") != std::string::npos))
@@ -2537,7 +2536,17 @@ int main(int argc, char **argv)
                     }
                     if (fetchReportDetail.empty())
                         fetchReportDetail = "nothing was reported.";
-                    fetchReportDetail += "   (the whole thing is in logs/" + games[index].id + "-fetch.log)";
+                    // What curl says about a folder it cannot write to helps nobody.
+                    const std::string trial = base + "/.write-test";
+                    if (std::ofstream(trial) << "x" << std::flush)
+                    {
+                        std::error_code trialEc;
+                        std::filesystem::remove(trial, trialEc);
+                        fetchReportDetail += "   (the whole thing is in logs/" + games[index].id + "-fetch.log)";
+                    }
+                    else
+                        fetchReportDetail = "This launcher's folder cannot be written to: " + base +
+                                            ". Move it somewhere under your own home folder and start it from there.";
                     if (!platform::commandExists("curl"))
                         fetchReportDetail += "   (curl was not found, and the launcher downloads a game's source "
                                              "with it. It ships with Windows 10 and with every desktop Linux.)";

@@ -50,7 +50,9 @@ target_link_libraries(ps2x_launcher PRIVATE raylib)
 # src/glibc_compat.c implements each one on top of the double-precision version that
 # every glibc has had for twenty years. A launcher has to run on the player's
 # machine, and the player's machine is not this one.
-if(NOT WIN32)
+# (Built with the port's cmake/toolchains/portable-linux-x86_64.cmake, as releases are,
+# neither program needs more than glibc 2.28, and nothing has to be wrapped.)
+if(NOT WIN32 AND NOT PS2X_PORTABLE_LINUX)
     target_link_options(ps2x_launcher PRIVATE
         "-Wl,--wrap=sqrtf" "-Wl,--wrap=acosf" "-Wl,--wrap=asinf" "-Wl,--wrap=atan2f"
         "-Wl,--wrap=fmod" "-Wl,--wrap=fmodf")

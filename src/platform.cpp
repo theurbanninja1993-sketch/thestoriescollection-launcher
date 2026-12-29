@@ -9,7 +9,9 @@
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
+#include <algorithm>
 #include <cstdlib>
+#include <string>
 
 namespace fs = std::filesystem;
 
@@ -34,6 +36,37 @@ namespace
 
 namespace platform
 {
+    void dropSteamLibraries()
+    {
+#if !defined(_WIN32)
+        const char *value = std::getenv("LD_LIBRARY_PATH");
+        if (value == nullptr)
+            return;
+        const std::string all = value;
+        std::string kept;
+        bool dropped = false;
+        for (size_t from = 0; from <= all.size();)
+        {
+            const size_t colon = std::min(all.find(':', from), all.size());
+            const std::string folder = all.substr(from, colon - from);
+            from = colon + 1;
+            std::string lower = folder;
+            for (char &c : lower)
+                c = c >= 'A' && c <= 'Z' ? static_cast<char>(c - 'A' + 'a') : c;
+            if (lower.find("steam") != std::string::npos)
+                dropped = true;
+            else if (!folder.empty())
+                kept += (kept.empty() ? "" : ":") + folder;
+        }
+        if (!dropped)
+            return;
+        if (kept.empty())
+            unsetenv("LD_LIBRARY_PATH");
+        else
+            setenv("LD_LIBRARY_PATH", kept.c_str(), 1);
+#endif
+    }
+
     std::string executableDirectory()
     {
 #if defined(_WIN32)

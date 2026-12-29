@@ -956,6 +956,7 @@ namespace
 
 int main(int argc, char **argv)
 {
+    platform::dropSteamLibraries();
     const std::string directory = platform::executableDirectory();
     // launcher.ini normally sits beside the executable (that is the release
     // layout); falling back to the working directory keeps development simple,

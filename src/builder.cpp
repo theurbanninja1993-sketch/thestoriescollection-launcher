@@ -837,10 +837,25 @@ namespace builder
             cb.onLine(std::to_string(programs) + " compiled program(s) now; relinking the game");
         // The build globs the programs folder at build time, so a build picks up
         // the new ones without configuring again.
+        // A linker that fails, or is stopped, leaves no game at all: keep the one there is.
+        const std::string game = join(buildDir, "ps2xRuntime/ps2EntryRunner") + exe;
+        const std::string spare = game + ".kept";
+        const fs::file_time_type builtAt = fs::last_write_time(game, ec);
+        const bool saved = !ec && fs::copy_file(game, spare, fs::copy_options::overwrite_existing, ec) && !ec;
         const int status = shell({cmake, "--build", buildDir, "--target", "ps2EntryRunner", "-j",
                                   std::to_string(cores())});
         if (status != 0 && cb.onLine)
             cb.onLine("relinking the game failed. Everything it printed is in the log.");
+        if (saved && status != 0)
+        {
+            fs::remove(game, ec);
+            fs::rename(spare, game, ec);
+            // As old as it is, so that the next build links again.
+            if (!ec)
+                fs::last_write_time(game, builtAt, ec);
+        }
+        else if (saved)
+            fs::remove(spare, ec);
         return status == 0;
     }
 

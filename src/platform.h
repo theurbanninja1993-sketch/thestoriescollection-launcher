@@ -25,6 +25,13 @@ namespace platform
     // runnable as far as this is concerned.
     bool fileIsExecutable(const std::string &path);
 
+    // Steam puts its own copies of system libraries (libcurl among them) in
+    // LD_LIBRARY_PATH, and a program started from it, or from a desktop started
+    // by it, hands them on: the system's cmake and linker then find those and the
+    // game does not link. Takes Steam's folders out of this process's environment, so
+    // out of everything it starts. Nothing on Windows.
+    void dropSteamLibraries();
+
     // Opens a URL in whatever this desktop uses for one. False only when the
     // launcher could not even start it, which is all a caller can act on.
     bool openUrl(const std::string &url);

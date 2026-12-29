@@ -271,6 +271,7 @@ namespace
 
 int main(int argc, char **argv)
 {
+    platform::dropSteamLibraries();
     std::string portDir;
     std::string image;
     std::string gameId;

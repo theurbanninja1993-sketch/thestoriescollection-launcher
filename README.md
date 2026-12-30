@@ -66,8 +66,6 @@ spending an evening on it rather than after.
 
 ## What is coming
 
-- **Bundling the toolchain**, so a build does not want cmake and a C++ compiler
-  installed first.
 - **A time estimate per step**, rather than the step list and a running clock.
 - **Packaging per OS** — one file to run for each platform.
 
@@ -107,8 +105,10 @@ Then press **B** and the wizard builds it, showing where it is as it goes:
 | Build and package Windows | cross-compiles it, then gathers one folder to copy across | ~15 min |
 
 From nothing that is roughly 20 to 25 minutes, most of it the compiler. The last
-two steps are only there when a Windows build is asked for. It needs a
-C++ toolchain and cmake, and produces the runner the menu then launches.
+two steps are only there when a Windows build is asked for. The
+compiler, CMake and Ninja it needs are fetched the first time (about 120 MB on Linux,
+200 MB on Windows) into `port/toolchains`; nothing is installed on the system. It
+produces the runner the menu then launches.
 
 **Windows builds.** Set `windows=1` under `[launcher]` and it also cross-compiles a
 Windows binary, then gathers the exe, its DLLs and the game's files into
@@ -246,8 +246,8 @@ tools/make_release.sh --linux --windows
 Builds both launchers and writes a self-contained folder for each under `dist/`,
 with `START-HERE.txt` and `CHECKSUMS.txt`. Attach those to a GitHub release: a
 player downloads one small folder (2 MB and 3 MB) and needs no compiler to *run*
-the launcher. Building a game still wants a C++ toolchain and cmake — there is no
-way around that, because the game is made on their own machine.
+the launcher. Building a game fetches its own compiler,
+CMake and Ninja, because the game is made on their own machine.
 
 The version lives in `VERSION` and is compiled into the binary, so `--version`, the
 folder name and the release cannot disagree about which one it is.

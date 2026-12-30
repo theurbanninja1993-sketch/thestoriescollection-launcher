@@ -106,12 +106,12 @@ cannot be: what makes them is your own PlayStation 2 disc.
     1. Run the launcher.       Linux: ./ps2x_launcher     Windows: ps2x_launcher.exe
     2. Press U on a game.      Fetches that game's source. Source only, never a build.
     3. Press B on that game.   Builds it from your disc, and shows where it is up to.
-     On Windows the first build fetches a compiler, CMake and Ninja (about
-     200 MB) into port\\toolchains. Nothing is installed on the system, and WSL
-     is not needed.
+     The first build fetches a compiler, CMake and Ninja (about 200 MB on Windows,
+     120 MB on Linux) into port/toolchains. Nothing is installed on the system, and
+     WSL is not needed.
     4. Click it, or press Cross, to play.
 
-On Linux step 3 needs a C++ toolchain and cmake. It takes about twenty minutes. If the
+Step 3 takes about twenty minutes. If the
 wizard cannot find your disc, put the image in the discs/ folder beside this file
 (an .iso, a .bin, a .cue sheet or a .chd all read), or insert the disc and press B
 again. A build can be stopped with Esc and started again, and whatever it printed
@@ -148,12 +148,17 @@ EOF
 # ------------------------------------------------------------------- platforms
 if [ $DO_LINUX -eq 1 ]; then
     say "building the launcher for Linux"
-    # C17 for the C parts, so that strtol does not become the C23 name that only
-    # glibc 2.38 and later have. The maths wrappers that stop the binary asking for
-    # GLIBC_2.43 live in CMakeLists.txt, where the linker flags belong.
-    run cmake -S "$ROOT" -B "$ROOT/build-release" -DCMAKE_BUILD_TYPE=Release \
-        -DCMAKE_C_FLAGS="-std=gnu17"
-    run cmake --build "$ROOT/build-release" --target ps2x_launcher -j "$(nproc)"
+    # With the port's portable compiler, so that it starts on any system with glibc 2.28
+    # (2018) and OpenGL: PORTABLE_TOOLCHAIN is the port's
+    # cmake/toolchains/portable-linux-x86_64.cmake, PS2X_ZIG_ROOT its Zig 0.14.1 folder.
+    [ -f "${PORTABLE_TOOLCHAIN:-}" ] && [ -x "${PS2X_ZIG_ROOT:-}/zig" ] ||
+        die "set PORTABLE_TOOLCHAIN and PS2X_ZIG_ROOT (see the comment here)"
+    run cmake -S "$ROOT" -B "$ROOT/build-release" -G Ninja -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_TOOLCHAIN_FILE="$PORTABLE_TOOLCHAIN" -DPS2X_ZIG_ROOT="$PS2X_ZIG_ROOT" \
+        -DCMAKE_C_FLAGS="-w"
+    run cmake --build "$ROOT/build-release" --target ps2x_launcher -j "${JOBS:-4}"
+    NEEDS="$(readelf -V "$ROOT/build-release/ps2x_launcher" | grep -oE 'GLIBC_[0-9.]+' | sort -Vu | tail -1)"
+    [ "$(printf '%s\nGLIBC_2.28\n' "$NEEDS" | sort -V | tail -1)" = GLIBC_2.28 ] || die "the launcher needs $NEEDS"
     [ -x "$ROOT/build-release/ps2x_launcher" ] || die "no binary was produced"
     run strip "$ROOT/build-release/ps2x_launcher" 2>/dev/null || true
     assemble linux "$ROOT/build-release/ps2x_launcher" ps2x_launcher
@@ -166,7 +171,7 @@ if [ $DO_WINDOWS -eq 1 ]; then
     run cmake -S "$ROOT" -B "$ROOT/build-win" -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_TOOLCHAIN_FILE="$ROOT/cmake/toolchains/llvm-mingw-x86_64.cmake" \
         -DLLVM_MINGW_ROOT="$TOOLCHAIN"
-    run cmake --build "$ROOT/build-win" --target ps2x_launcher -j "$(nproc)"
+    run cmake --build "$ROOT/build-win" --target ps2x_launcher -j "${JOBS:-4}"
     [ -f "$ROOT/build-win/ps2x_launcher.exe" ] || die "no .exe was produced"
     assemble windows "$ROOT/build-win/ps2x_launcher.exe" ps2x_launcher.exe
 fi
